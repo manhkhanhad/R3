@@ -146,3 +146,17 @@ def test_collator_passes_own_row():
     out = collate([{"input_ids": [1, 1], "attention_mask": [1, 1], "labels": [-100, 1], "support_ids": [3, 4], "own_row": 7},
                    {"input_ids": [1], "attention_mask": [1], "labels": [1], "support_ids": [5, 6], "own_row": 9}])
     assert out["own_row"].tolist() == [7, 9]
+
+
+def test_checkpoint_retention_keeps_runner_up_when_latest_is_worse(tmp_path):
+    from types import SimpleNamespace
+    from collab_rec_train import KeepBestCheckpoints
+
+    callback = KeepBestCheckpoints(2)
+    state = SimpleNamespace(log_history=[])
+    args = SimpleNamespace(output_dir=tmp_path, should_save=True)
+    for step, loss in enumerate([0.6, 0.4, 0.7, 0.5], start=1):
+        (tmp_path / f"checkpoint-{step}").mkdir()
+        state.log_history.append({"step": step, "eval_loss": loss})
+        callback.on_save(args, state, None)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["checkpoint-2", "checkpoint-4"]

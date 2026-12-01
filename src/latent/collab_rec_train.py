@@ -4,6 +4,9 @@ Same protocol as latent_attention_train.py: HF Trainer, warmup 20, epoch eval/sa
 best checkpoint by valid loss, early stopping patience 1.
 """
 import os
+import math
+import shutil
+from pathlib import Path
 import sys
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -55,6 +58,28 @@ class AuxLossLog(transformers.TrainerCallback):
                   f"over {len(vals)} micro-batches", flush=True)
             self.model.aux_log = []
         return control
+
+
+class KeepBestCheckpoints(transformers.TrainerCallback):
+    """Retain scored epoch checkpoints by validation loss, preferring earlier ties."""
+
+    def __init__(self, limit):
+        self.limit = limit
+
+    def on_save(self, args, state, control, **kwargs):
+        if not args.should_save or not self.limit or self.limit < 1:
+            return
+        scored = []
+        for entry in state.log_history:
+            if "eval_loss" not in entry:
+                continue
+            step = entry["step"]
+            path = Path(args.output_dir) / f"checkpoint-{step}"
+            if path.is_dir():
+                loss = entry["eval_loss"]
+                scored.append((loss if math.isfinite(loss) else math.inf, step, path))
+        for _, _, path in sorted(set(scored))[self.limit:]:
+            shutil.rmtree(path)
 
 
 class StopAfterSteps(transformers.TrainerCallback):
@@ -196,7 +221,9 @@ def train(
             eval_strategy="no" if check else "epoch",
             save_strategy="no" if check else "epoch",
             output_dir=output_dir,
-            save_total_limit=save_total_limit,
+            save_total_limit=None,  # KeepBestCheckpoints handles rotation by validation loss.
+            metric_for_best_model="eval_loss",
+            greater_is_better=False,
             save_only_model=save_only_model,
             load_best_model_at_end=not check,
             label_names=["labels"],
@@ -207,7 +234,8 @@ def train(
             max_grad_norm=max_grad_norm,
         ),
         data_collator=DataCollatorForSeq2Seq(tokenizer, pad_to_multiple_of=8, return_tensors="pt", padding=True),
-        callbacks=([StopAfterSteps(stop_after_steps)] if check else [EarlyStoppingCallback(early_stopping_patience=1)])
+        callbacks=([StopAfterSteps(stop_after_steps)] if check else [EarlyStoppingCallback(early_stopping_patience=1),
+                                                             KeepBestCheckpoints(save_total_limit)])
         + ([AuxLossLog(model)] if rationale_beta > 0 else []),
     )
     model.config.use_cache = False

@@ -29,7 +29,7 @@ python "$root/src/latent/collab_rec_train.py" \
     --base_model "${BASE_MODEL:-Qwen/Qwen2.5-1.5B}" --category "$category" \
     --train_file "${train[0]}" --eval_file "${valid[0]}" --output_dir "$out" \
     --collab_dir "$collab" --support_k "$k" --rationale_beta "$beta" \
-    --batch_size 128 --micro_batch_size "$micro" --learning_rate 3e-4 \
+    --save_total_limit 2 --batch_size 128 --micro_batch_size "$micro" --learning_rate 3e-4 \
     --target_format end_predict --loss_average micro_batch --max_grad_norm 0
 python "$root/src/latent/collab_rec_eval.py" --base_model "$out" --category "$category" \
     --test_data_path "${test[0]}" --info_file "${info[0]}" --sample -1 \
