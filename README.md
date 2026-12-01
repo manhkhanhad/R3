@@ -27,3 +27,13 @@ If you find our paper or code helpful to your work, please cite it.
   year={2025}
 }
 ```
+
+To reproduce the CDs MotiveRec baseline from IntuRec job 368133, submit from the
+worktree root with `mkdir -p run_logs && sbatch scripts/motiverec_368133.sbatch`.
+This entry point uses the reference reader, prompt tokens, batching, optimizer
+loop and constrained decoding from the IntuRec source snapshot `ad1f510`.
+The archived job records its settings but does not record a Git revision.
+It reads the original v6/P1000 retrieval files from the adjacent IntuRec
+worktree and writes fresh checkpoints under `reference_368133/retrain_<job id>`.
+The reported test ranking uses the last epoch; checkpoint retention additionally
+preserves the two epochs with the lowest validation NTP loss.
