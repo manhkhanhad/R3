@@ -23,12 +23,18 @@ for inputs in train valid test info; do
         exit 2
     fi
 done
-out=${OUTPUT_DIR:-$root/output_dir/motiverec/${category}_k${k}_beta${beta}}
+curriculum=()
+suffix=""
+if [[ ${MOTIVE_INSERTION:-0} == 1 ]]; then
+    curriculum=(--support_source motive --motive_insertion True)
+    suffix="_motive_insertion"
+fi
+out=${OUTPUT_DIR:-$root/output_dir/motiverec/${category}_k${k}_beta${beta}${suffix}}
 collab=${COLLAB_DIR:-$(dirname "$(dirname "$common")")/IntuRec/data/$category/collab}
 python "$root/src/latent/collab_rec_train.py" \
     --base_model "${BASE_MODEL:-Qwen/Qwen2.5-1.5B}" --category "$category" \
     --train_file "${train[0]}" --eval_file "${valid[0]}" --output_dir "$out" \
-    --collab_dir "$collab" --support_k "$k" --rationale_beta "$beta" \
+    "${curriculum[@]}" --collab_dir "$collab" --support_k "$k" --rationale_beta "$beta" \
     --save_total_limit 2 --batch_size 128 --micro_batch_size "$micro" --learning_rate 3e-4 \
     --target_format end_predict --loss_average micro_batch --max_grad_norm 0
 python "$root/src/latent/collab_rec_eval.py" --base_model "$out" --category "$category" \

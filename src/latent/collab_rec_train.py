@@ -4,6 +4,8 @@ Same protocol as latent_attention_train.py: HF Trainer, warmup 20, epoch eval/sa
 best checkpoint by valid loss, early stopping patience 1.
 """
 import os
+import json
+import numpy as np
 import math
 import shutil
 from pathlib import Path
@@ -82,6 +84,33 @@ class KeepBestCheckpoints(transformers.TrainerCallback):
             shutil.rmtree(path)
 
 
+class MotiveInsertion(transformers.TrainerCallback):
+    """Mix true motives into training rows whose retrieved top-k missed every true motive."""
+
+    def __init__(self, dataset, labels, seed):
+        self.seed = seed
+        self.eligible = []
+        for idx, example in enumerate(dataset):
+            predicted = example["support_ids"]
+            true = list(dict.fromkeys(labels[dataset.original_row(idx)]))[:len(predicted)]
+            if true and set(true).isdisjoint(predicted):
+                self.eligible.append((example, predicted, true + predicted[:len(predicted) - len(true)]))
+
+    def on_epoch_begin(self, args, state, control, **kwargs):
+        epoch = int(state.epoch or 0)
+        probability = max(0.0, 1.0 - epoch / max(1, args.num_train_epochs - 1))
+        rng = np.random.default_rng([self.seed, epoch])
+        inserted = 0
+        for example, predicted, mixed in self.eligible:
+            if rng.random() < probability:
+                example["support_ids"] = rng.permutation(mixed).tolist()
+                inserted += 1
+            else:
+                example["support_ids"] = predicted
+        print(f"Epoch {epoch + 1}: motive insertion p={probability:.2f}, "
+              f"inserted on {inserted}/{len(self.eligible)} eligible training rows", flush=True)
+
+
 class StopAfterSteps(transformers.TrainerCallback):
     """Check runs: stop after N optimizer steps while keeping the full-run LR schedule."""
 
@@ -104,6 +133,7 @@ def train(
     eval_sample: int = None,
     seed: int = 0,
     # CollabRec
+    motive_insertion: bool = False,
     support_source: str = "peer",  # peer | motive | oracle_motive | none
     support_mode: str = "text",  # text | emb
     support_k: int = 10,
@@ -129,6 +159,8 @@ def train(
     aux_temperature: float = 0.05,
     aux_negatives: int = 63,
 ):
+    if motive_insertion and (support_source != "motive" or support_k < 1 or num_epochs < 2):
+        raise ValueError("motive insertion requires motive supports, positive k, and at least two epochs")
     if target_format not in TARGET_FORMATS:
         raise ValueError(f"target_format must be one of {TARGET_FORMATS}")
     if loss_average not in ("batch", "micro_batch"):
@@ -141,7 +173,7 @@ def train(
     init_training_run(dataset=category, run_name=wandb_run_name,
                       config={"base_model": base_model, "train_file": train_file, "eval_file": eval_file,
                               "output_dir": output_dir, "dataset": category, "collab_rec": spec})
-    spec.update(rationale_beta=float(rationale_beta), aux_temperature=float(aux_temperature),
+    spec.update(motive_insertion=motive_insertion, rationale_beta=float(rationale_beta), aux_temperature=float(aux_temperature),
                 aux_negatives=int(aux_negatives), max_grad_norm=float(max_grad_norm))
     print("collab_rec:", spec)
     category_text = CATEGORY[category]
@@ -201,7 +233,17 @@ def train(
 
     check = stop_after_steps > 0
     from datasets import Dataset as HFDataset
-    hf_train = HFDataset.from_dict({k: [v[k] for v in train_data] for k in train_data[0].keys()})
+    callbacks = [] if check else [KeepBestCheckpoints(save_total_limit)]
+    if motive_insertion:
+        with open(Path(spec["collab_dir"]) / "motive_corpus/row_motives_train.json") as f:
+            callbacks.append(MotiveInsertion(train_data, json.load(f), seed))
+        hf_train = train_data  # Epoch callbacks update the examples read by the dataloader.
+    else:
+        if not check:
+            callbacks.append(EarlyStoppingCallback(early_stopping_patience=1))
+        hf_train = HFDataset.from_dict({k: [v[k] for v in train_data] for k in train_data[0].keys()})
+    if check:
+        callbacks.append(StopAfterSteps(stop_after_steps))
     hf_val = HFDataset.from_dict({k: [v[k] for v in val_data] for k in val_data[0].keys()})
     trainer = transformers.Trainer(
         model=model,
@@ -234,9 +276,7 @@ def train(
             max_grad_norm=max_grad_norm,
         ),
         data_collator=DataCollatorForSeq2Seq(tokenizer, pad_to_multiple_of=8, return_tensors="pt", padding=True),
-        callbacks=([StopAfterSteps(stop_after_steps)] if check else [EarlyStoppingCallback(early_stopping_patience=1),
-                                                             KeepBestCheckpoints(save_total_limit)])
-        + ([AuxLossLog(model)] if rationale_beta > 0 else []),
+        callbacks=callbacks + ([AuxLossLog(model)] if rationale_beta > 0 else []),
     )
     model.config.use_cache = False
     trainer.train(resume_from_checkpoint=resume_from_checkpoint)
