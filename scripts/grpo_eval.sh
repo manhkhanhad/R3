@@ -3,7 +3,7 @@ array=(0 1)
 nn=2
 
 for category in "CDs_and_Vinyl"; do
-    path_to_data=data
+    path_to_data="${DATA_ROOT:-data}"
     train_file=$(ls -f ${path_to_data}/${category}/train/${category}*11.csv)
     eval_file=$(ls -f ${path_to_data}/${category}/valid/${category}*11.csv)
     test_file=$(ls -f ${path_to_data}/${category}/test/${category}*11.csv)

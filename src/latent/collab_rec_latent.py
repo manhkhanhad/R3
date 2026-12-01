@@ -222,7 +222,6 @@ class CollabLatentModel(LatentModel):
             if rows.tolist() != list(range(input_ids.shape[0])):
                 raise ValueError("InfoNCE expects one thought per row in order")
             self._thought = latent
-        latent = self.observe_reasoning_latent(latent)
         input_embs = self.model.embed_tokens(input_ids)
         input_embs[rows, cols] = latent.to(input_embs.dtype)
         return input_embs

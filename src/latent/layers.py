@@ -140,64 +140,7 @@ class LatentModel(Qwen2ForCausalLM):
     def __init__(self, config):
         super().__init__(config)
         # self.mlp = Noise(config.hidden_size)
-        decomposition = getattr(config, "latent_decomposition", None)
-        if decomposition:
-            from decomposed_attention import build_decomposed_attention
-            self.attention = build_decomposed_attention(config.hidden_size, decomposition)
-        else:
-            self.attention = SelfAttentionLayer(config.hidden_size)
-
-        residual = getattr(config, "latent_residual_correction", None)
-        if residual:
-            from residual_correction_attention import wrap_with_residual_correction
-            self.attention = wrap_with_residual_correction(
-                self.attention, config.hidden_size, residual
-            )
-
-        neighbor = getattr(config, "latent_neighbor_refinement", None)
-        if neighbor:
-            if neighbor.get("outcome_grounded", False):
-                from outcome_memory import OutcomeMemoryLayer
-                self.attention = OutcomeMemoryLayer(self.attention, config.hidden_size, neighbor)
-            elif neighbor.get("projected", False):
-                from projected_neighbor_refinement import wrap_with_projected_neighbor_refinement
-                self.attention = wrap_with_projected_neighbor_refinement(
-                    self.attention, config.hidden_size, neighbor
-                )
-            else:
-                from neighbor_refinement_attention import wrap_with_neighbor_refinement
-                self.attention = wrap_with_neighbor_refinement(
-                    self.attention, config.hidden_size, neighbor
-                )
-
-        self.last_soft_vocab_entropy = None
-        self.last_soft_vocab_max_probability = None
-        self.last_soft_vocab_raw_norm = None
-        self.last_soft_vocab_norm = None
-
-    def project_reasoning_latent(self, latent: torch.Tensor) -> torch.Tensor:
-        """Map ``latent`` to input-embedding space when enabled in config.
-
-        Keeping this selection in the base checkpoint class ensures training,
-        ordinary ranking evaluation, and generation all use the same latent.
-        With no config flag, the baseline path is exactly the identity.
-        """
-        spec = getattr(self.config, "latent_soft_vocabulary", None)
-        if not spec:
-            return latent
-
-        from soft_vocabulary import project_to_soft_vocabulary
-
-        soft_latent, diagnostics = project_to_soft_vocabulary(self, latent, spec)
-        self.last_soft_vocab_entropy = diagnostics["entropy"]
-        self.last_soft_vocab_max_probability = diagnostics["max_probability"]
-        self.last_soft_vocab_raw_norm = diagnostics["raw_norm"]
-        self.last_soft_vocab_norm = diagnostics["soft_norm"]
-        return soft_latent
-
-    def observe_reasoning_latent(self, latent: torch.Tensor) -> torch.Tensor:
-        """Optional training hook; the baseline leaves the latent unchanged."""
-        return latent
+        self.attention = SelfAttentionLayer(config.hidden_size)
 
     def generate_embs(self, input_ids, attention_mask):
         output_mid = super().forward(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True)
@@ -207,15 +150,10 @@ class LatentModel(Qwen2ForCausalLM):
         hidden_states = output_mid['hidden_states']
         input_embs = self.model.embed_tokens(input_ids)
 
-        reasoning_latent = self.attention(
+        input_embs[where_thought_ids[:, 0], where_thought_ids[:, 1]] = self.attention(
             hidden_states=hidden_states[-1], attention_mask=attention_mask,
             thought_id_idx=where_thought_ids[:, 1],
-        )
-        reasoning_latent = self.observe_reasoning_latent(reasoning_latent)
-        reasoning_latent = self.project_reasoning_latent(reasoning_latent)
-        input_embs[where_thought_ids[:, 0], where_thought_ids[:, 1]] = reasoning_latent.to(
-            input_embs.dtype
-        )
+        ).to(input_embs.dtype)
 
         return input_embs
 
@@ -234,23 +172,10 @@ class LatentModel(Qwen2ForCausalLM):
         return_dict: Optional[bool] = None,
         cache_position: Optional[torch.LongTensor] = None,
         num_logits_to_keep: int = 0,
-        query_time=None,
-        query_user=None,
         **kwargs,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
         if input_ids is not None and inputs_embeds is None and input_ids.size() == attention_mask.size():
-            if (getattr(self.config, "latent_neighbor_refinement", None) or {}).get("outcome_grounded", False):
-                previous = self.attention.query_time, self.attention.query_user
-                if query_time is not None:
-                    self.attention.query_time = query_time
-                if query_user is not None:
-                    self.attention.query_user = query_user
-                try:
-                    inputs_embeds = self.generate_embs(input_ids, attention_mask)
-                finally:
-                    self.attention.query_time, self.attention.query_user = previous
-            else:
-                inputs_embeds = self.generate_embs(input_ids, attention_mask)
+            inputs_embeds = self.generate_embs(input_ids, attention_mask)
             input_ids = None
         # elif input_ids is not None and inputs_embeds is None and input_ids.size()!=attention_mask.size():
             # 这个时候是在做生成任务，已经有了cache所以用input_ids即可
@@ -269,3 +194,6 @@ class LatentModel(Qwen2ForCausalLM):
             num_logits_to_keep=num_logits_to_keep,
             **kwargs,
         )
+
+
+

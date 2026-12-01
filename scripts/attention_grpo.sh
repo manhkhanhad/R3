@@ -3,7 +3,7 @@
 for category in "CDs_and_Vinyl"; do
 
     # path_to_data="data/CDs_and_Vinyl_3_2022-10-2023-10_randNeg"
-    path_to_data=data/${category}
+    path_to_data="${DATA_ROOT:-data}/${category}"
     train_file=$(ls -f ${path_to_data}/train/${category}*.csv)
     eval_file=$(ls -f ${path_to_data}/valid/${category}*.csv)
     test_file=$(ls -f ${path_to_data}/test/${category}*.csv)

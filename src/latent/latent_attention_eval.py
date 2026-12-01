@@ -3,17 +3,13 @@ import sys
 import os
 current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, current_dir)
-sys.path.insert(0, os.path.dirname(current_dir))
 import torch
 import json
 from transformers import GenerationConfig,  AutoTokenizer
 from layers import LatentModel
 from reasoning_dataset import  LatentRDataset
-from outcome_memory import OutcomeMemoryDataset
 from transformers import  LogitsProcessorList, TemperatureLogitsWarper
 from LogitProcesser import CFEnhancedLogitsProcessor, get_hash, get_prefix_data
-from experiment_tracking import init_evaluation_run
-from utils.ranking_metrics import calculate_ranking_metrics
 
 if torch.cuda.is_available():
     device = "cuda"
@@ -33,20 +29,9 @@ def main(
     seed: int = 0,
     temperature: float=1.0,
     guidance_scale: float=1.0,
-    length_penalty: float=1.0,
-    wandb_run_name: str = None,
+    length_penalty: float=1.0
 ):
-    dataset_name = category
-    wandb_run = init_evaluation_run(
-        dataset=dataset_name,
-        run_name=wandb_run_name,
-        config={
-            "base_model": base_model,
-            "test_data_path": test_data_path,
-            "dataset": dataset_name,
-        },
-    )
-    category_dict = {"Steam": "video games", "Yelp": "restaurants", "Goodreads": "books", "Mobilerec": "mobile apps", "Office_Products": "office products", "Books": "books", "steam": "games", "CDs_and_Vinyl": "musics", "Toys_and_Games": "toys and games", "Video_Games": "video games", "Musical_Instruments": "music instruments", "Sports_and_Outdoors": "sports and outdoors", "Pet_Supplies": "pet supplies", "Arts_Crafts_and_Sewing": "arts products", "STEAM": "games", "Movielens": "movie",
+    category_dict = {"Office_Products": "office products", "Books": "books", "steam": "games", "CDs_and_Vinyl": "musics", "Toys_and_Games": "toys and games", "Video_Games": "video games", "Musical_Instruments": "music instruments", "Sports_and_Outdoors": "sports and outdoors", "Pet_Supplies": "pet supplies", "Arts_Crafts_and_Sewing": "arts products", "STEAM": "games", "Movies": "movie",
                      "yelp": "resturant" }
     category = category_dict[category]
 
@@ -66,11 +51,7 @@ def main(
     tokenizer.pad_token = tokenizer.eos_token
     tokenizer.pad_token_id = tokenizer.eos_token_id
     tokenizer.padding_side = "left"
-    outcome_memory = (getattr(model.config, "latent_neighbor_refinement", None) or {}).get("outcome_grounded", False)
-    if outcome_memory:
-        torch.manual_seed(seed)
-    dataset_class = OutcomeMemoryDataset if outcome_memory else LatentRDataset
-    val_dataset=dataset_class(train_file=test_data_path, tokenizer=tokenizer,max_len=2560, category=category, test=True,K=4, seed=seed,
+    val_dataset=LatentRDataset(train_file=test_data_path, tokenizer=tokenizer,max_len=2560, category=category, test=True,K=4, seed=seed,
                               sample=sample)
         
     encodings = [val_dataset.__getitem__(i) for i in range(len(val_dataset))]
@@ -126,22 +107,16 @@ def main(
             )
             logits_processor = LogitsProcessorList([TemperatureLogitsWarper(temperature=temperature), ccc])
 
-            memory_kwargs = {}
-            if outcome_memory:
-                memory_kwargs = {key: torch.tensor([e[key] for e in encodings], device=device)
-                                 for key in ("query_time", "query_user")}
             generation_output = model.generate(
                 torch.tensor([_ for _ in padding_encodings["input_ids"]]).to(device),
                 generation_config=generation_config,
                 return_dict_in_generate=True,
                 output_scores=True,
-                **memory_kwargs,
                 logits_processor=logits_processor,
                 attention_mask=torch.tensor([_ for _ in padding_encodings["attention_mask"]]).to(device),
             )
     
-        decode_start = maxLen if outcome_memory else minLen-5
-        s = generation_output.sequences[:, decode_start:]
+        s = generation_output.sequences[:, minLen-5:]
         # sequence_scores = [[0 for i in range(len(generation_output.scores))] for _ in range(num_beams)]
         # for i in range(num_beams):
         #     for j in range(L, len(generation_output.sequences[i])):
@@ -186,13 +161,10 @@ def main(
     with open(result_json_data, 'w') as f:
         json.dump(test_data, f, indent=4)
 
-    if wandb_run is not None:
-        metrics = calculate_ranking_metrics(test_data, info_file)
-        wandb_run.log({f"evaluation_shard/{key}": value for key, value in metrics.items()})
-        wandb_run.finish()
-
 if __name__ == '__main__':
     fire.Fire(main)
+
+
 
 
 

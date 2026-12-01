@@ -1,7 +1,7 @@
 
 # CDs_and_Vinyl
 category="CDs_and_Vinyl"
-base_data_dir=data/${category}
+base_data_dir="${DATA_ROOT:-data}/${category}"
 # base_data_dir="data/CDs_and_Vinyl_3_2022-10-2023-10_randNeg"
 tdir=test
 train_file=$(ls -f ${base_data_dir}/train/${category}*.csv)
