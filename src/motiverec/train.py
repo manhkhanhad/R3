@@ -267,6 +267,11 @@ def train(model, tokenizer, train_loader, valid_loader, optimizer, scheduler, de
                     totals[k].append(step[k] / accum)
                 step = {k: 0.0 for k in totals}
                 if (ministep + 1) % (10 * accum) == 0:
+                    if tracking is not None:
+                        tracking.log({
+                            "train/global_step": global_step,
+                            "train/loss": float(np.mean(totals["loss"])),
+                        }, step=global_step, commit=(ministep + 1) // accum != n_steps)
                     duration = time.time() - time_start
                     time_start = time.time()
                     print(f"Step [{(ministep + 1) // accum}/{n_steps}] - Avg Total Loss: {np.mean(totals['loss']):.4f}, "
