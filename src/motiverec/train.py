@@ -220,13 +220,14 @@ def initial_dataloaders(args, tokenizer):
     return loaders["train"], loaders["valid"], loaders["test"]
 
 
-def train(model, tokenizer, train_loader, valid_loader, optimizer, scheduler, device, args):
+def train(model, tokenizer, train_loader, valid_loader, optimizer, scheduler, device, args, tracking=None):
     output_dir = run_dir(args)
     os.makedirs(output_dir, exist_ok=True)
     saved_epochs = []
     min_valid_loss = float("inf")
     accum = args.train_batch_size // args.train_micro_batch_size
-    n_steps = (len(train_loader) + accum - 1) // accum
+    global_step = 0
+    n_steps = len(train_loader) // accum
     for epoch in range(args.nums_epoch):
         print(f"Epoch [{epoch + 1}] - Start Training", flush=True)
         if args.insert_p_start >= 0:
@@ -258,6 +259,7 @@ def train(model, tokenizer, train_loader, valid_loader, optimizer, scheduler, de
                 if args.grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                 optimizer.step()
+                global_step += 1
                 if scheduler is not None:
                     scheduler.step()
                 optimizer.zero_grad()
@@ -318,9 +320,13 @@ def train(model, tokenizer, train_loader, valid_loader, optimizer, scheduler, de
             print(f"Epoch [{epoch + 1}] - Valid gates: true {t.mean():.4f} (n {len(t)}) wrong {f_.mean():.4f} "
                   f"(n {len(f_)}) AUC {auc:.4f}", flush=True)
         validation_loss = float(np.mean(valid["ntp"]))
-        import wandb
-        if wandb.run is not None:
-            wandb.log({"epoch": epoch + 1, "eval/loss": validation_loss, "train/loss": float(np.mean(totals["loss"]))})
+        if tracking is not None:
+            tracking.log({
+                "train/global_step": global_step,
+                "epoch": epoch + 1,
+                "eval/loss": validation_loss,
+                "train/loss": float(np.mean(totals["loss"])),
+            }, step=global_step)
         # Retain the two best epoch snapshots in addition to the original best export.
         epoch_dir = os.path.join(output_dir, f"epoch_{epoch + 1}")
         saved_epochs.append((validation_loss, epoch + 1, epoch_dir))
@@ -394,6 +400,9 @@ def run():
     args = parser_args()
     from experiment_tracking import init_training_run
     tracking = init_training_run(dataset=args.dataset, run_name=args.run_name, config=vars(args).copy())
+    if tracking is not None:
+        for metric in ("eval/loss", "train/loss"):
+            tracking.define_metric(metric, step_metric="train/global_step")
     print(json.dumps(vars(args), sort_keys=True), flush=True)
     set_seed(args)
     device = get_device(args)
@@ -415,7 +424,7 @@ def run():
             batchnum_per_epoch=(len(train_loader.dataset) + args.train_batch_size - 1) // args.train_batch_size,
             scheduler_type="linear")
         # As in run_inturec_f2.py, the test set is decoded with the model after the last epoch.
-        train(model, tokenizer, train_loader, valid_loader, optimizer, scheduler, device, args)
+        train(model, tokenizer, train_loader, valid_loader, optimizer, scheduler, device, args, tracking)
 
     info_files = glob.glob(os.path.join(f"{args.data_path}/{args.dataset}/info", "*.txt"))
     assert len(info_files) == 1, "There should be only one txt file in the directory."
