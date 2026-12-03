@@ -351,7 +351,7 @@ def train(model, tokenizer, train_loader, valid_loader, optimizer, scheduler, de
 
 
 @torch.no_grad()
-def evaluate(model, tokenizer, test_dataset, info_file, args):
+def evaluate(model, tokenizer, test_dataset, info_file, args, latent_directions=None):
     hash_dict = get_prefix_data_inturec_f2(info_file, tokenizer)
 
     def prefix_allowed_tokens_fn(batch_id, input_ids):
@@ -380,8 +380,22 @@ def evaluate(model, tokenizer, test_dataset, info_file, args):
             IntuRecLogitsProcessor(tokenizer=tokenizer, model=model, prefix_allowed_tokens_fn=prefix_allowed_tokens_fn,
                                    num_beams=args.topk, guide_token="<|StartPredict|>"),
         ])
-        out = model.generate(input_ids=input_ids, attention_mask=attention_mask, generation_config=generation_config,
-                             return_dict_in_generate=True, output_scores=True, logits_processor=logits_processor, **extra)
+        hook = None
+        if latent_directions is not None:
+            directions = latent_directions[start:start + len(batch)].to(model.device)
+            def replace_latent(module, inputs, thought):
+                # Beam search expands each row contiguously. Reuse the same direction
+                # for every beam and every decoding step, including uncached forwards.
+                expanded = directions.repeat_interleave(args.topk, dim=0)
+                assert expanded.shape == thought.shape
+                return (expanded * thought.float().norm(dim=-1, keepdim=True)).to(thought.dtype)
+            hook = model.injectnet.register_forward_hook(replace_latent)
+        try:
+            out = model.generate(input_ids=input_ids, attention_mask=attention_mask, generation_config=generation_config,
+                                 return_dict_in_generate=True, output_scores=True, logits_processor=logits_processor, **extra)
+        finally:
+            if hook is not None:
+                hook.remove()
 
         seqs = out.sequences
         pos_s = seqs.eq(start_id).long().argmax(dim=1)
