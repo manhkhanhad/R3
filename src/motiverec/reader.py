@@ -3,6 +3,7 @@ import torch
 from transformers import Qwen2ForCausalLM
 from transformers.modeling_outputs import CausalLMOutputWithPast
 import torch.nn as nn
+import torch.nn.functional as F
 from inject import InjectNet
 
 
@@ -76,6 +77,14 @@ class CollabRecF2(Qwen2ForCausalLM):
             self.support_proj = nn.Linear(rationale_dim, config.hidden_size)
             self.support_attn = SupportAttention(config.hidden_size)
             self.rationale_head = nn.Linear(config.hidden_size, rationale_dim)
+        self.thought_compose = getattr(config, "thought_compose", "legacy")
+        if self.thought_compose == "retconfbal":
+            from ratt import RATT
+            if self.readout != "inject" or self.support_mode != "text":
+                raise ValueError("retconfbal requires text supports and InjectNet")
+            self.ratt = RATT(config.hidden_size)
+            self.conf_scale = nn.Parameter(torch.ones(()))
+            self.conf_bias = nn.Parameter(torch.zeros(()))
         self.reason_step = 1
         self.beta = 0.0
         # Contrastive support loss (IntuRec's intuition-loss analog), weight gamma: the thought built
@@ -149,7 +158,7 @@ class CollabRecF2(Qwen2ForCausalLM):
 
     def generate_embs(self, input_ids, support_emb=None, own_rationale=None,
                       support_tokens=None, own_tokens=None, neg_tokens=None,
-                      rand_support_tokens=None, anchor_tokens=None, support_is_true=None):
+                      rand_support_tokens=None, anchor_tokens=None, support_is_true=None, motive_conf=None, motive_oracle=None):
         # input_ids: [bsz, seqlen]
         # "emb" mode:  support_emb [bsz, M, rationale_dim], own_rationale [bsz, rationale_dim]
         # "text" mode: support_tokens [bsz, M, len], own_tokens [bsz, len], neg_tokens [bsz, N, len]
@@ -168,7 +177,22 @@ class CollabRecF2(Qwen2ForCausalLM):
 
         batch_indices = torch.arange(input_ids.shape[0], device=input_ids.device)
 
-        if self.support_mode == "text":
+        if self.thought_compose == "retconfbal":
+            latent = self.ratt(mid_state, input_ids != self.config.pad_token_id, thought_ids_first)
+            his_query = latent.to(mid_state.dtype).unsqueeze(1)
+            thought = latent
+            if support_tokens is not None:
+                if motive_conf is None:
+                    raise ValueError("Missing per-row retriever confidence")
+                mix = self.inject(his_query, support_tokens).float()
+                c = torch.sigmoid(self.conf_scale.float() * motive_conf.float() + self.conf_bias.float())
+                if motive_oracle is not None:
+                    c = torch.where(motive_oracle.bool(), 1.0, c)
+                c = c.unsqueeze(-1)
+                t = latent.float()
+                norm = t.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                thought = norm * ((1 - c) * t / norm + c * F.normalize(mix, dim=-1, eps=1e-6))
+        elif self.support_mode == "text":
             if support_tokens is not None and self.readout == "gated":
                 thought, self._selection_loss, gates = self.gated_readout(his_query, support_tokens, support_is_true)
                 self.last_gates = gates.detach()
@@ -182,6 +206,8 @@ class CollabRecF2(Qwen2ForCausalLM):
                 supports = self.support_proj(support_emb.to(self.support_proj.weight.dtype))  # [bsz, M, dim]
             thought = self.support_attn(his_query, supports)  # [bsz, dim]
         thought = thought.to(inputs_embeds.dtype)
+        if self.thought_compose == "retconfbal":
+            inputs_embeds = inputs_embeds.clone()  # Preserve the history-pass inputs for backward.
         inputs_embeds[batch_indices, thought_ids_first] = thought
 
         if self.reason_step > 1:
@@ -239,6 +265,8 @@ class CollabRecF2(Qwen2ForCausalLM):
         rand_support_tokens: Optional[torch.LongTensor] = None,
         anchor_tokens: Optional[torch.LongTensor] = None,
         motive_target: Optional[torch.LongTensor] = None,
+        motive_conf: Optional[torch.FloatTensor] = None,
+        motive_oracle: Optional[torch.FloatTensor] = None,
         support_is_true: Optional[torch.FloatTensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
         past_key_values=None,
@@ -259,7 +287,7 @@ class CollabRecF2(Qwen2ForCausalLM):
             self.last_gates = None
             inputs_embeds, loss_rationale, loss_support = self.generate_embs(
                 input_ids, support_emb, own_rationale, support_tokens, own_tokens, neg_tokens,
-                rand_support_tokens, anchor_tokens, support_is_true)
+                rand_support_tokens, anchor_tokens, support_is_true, motive_conf, motive_oracle)
             loss_selection = self._selection_loss
             use_head = self.motive_head_weight > 0 and motive_target is not None and labels is not None
             outputs = super().forward(

@@ -69,6 +69,7 @@ def parser_args():
                         help="Decode diagnostics: motives fed at decode (true = oracle, use with --eval_split valid).")
     parser.add_argument("--eval_split", choices=["test", "valid"], default="test",
                         help="Split decoded by --train_or_test test (valid for oracle diagnostics).")
+    parser.add_argument("--thought_compose", choices=["legacy", "retconfbal"], default="legacy")
     parser.add_argument("--readout", choices=["inject", "gated"], default="inject",
                         help="How the thought reads text supports: IntuRec's InjectNet, or the relevance-gated "
                              "readout of CollabRec 356575 (selection BCE, weight --sel_weight).")
@@ -162,6 +163,9 @@ def initial_model(args, device):
         config.support_mode = args.support_mode
         config.motive_pool = args.motive_pool
         config.motive_head_weight = args.motive_head_weight
+        config.thought_compose = args.thought_compose
+        if args.thought_compose == "retconfbal":
+            config.latent_extract = "ratt"
         config.readout = args.readout
         if args.motive_head_weight > 0:
             assert args.motive_corpus, "--motive_head_weight needs --motive_corpus"
@@ -181,6 +185,14 @@ def initial_model(args, device):
         if args.beta > 0 and args.support_mode == "emb":
             model.rationale_bank = torch.from_numpy(
                 np.load(os.path.join(args.support_dir, "rationale_emb_train.npy"))).float().to(device)
+    args.thought_compose = model.thought_compose
+    if model.thought_compose == "retconfbal":
+        model.conf_scale.data = model.conf_scale.data.float()
+        model.conf_bias.data = model.conf_bias.data.float()
+        if args.train_or_test == "train":
+            with torch.no_grad():
+                model.conf_scale.fill_(1)
+                model.conf_bias.zero_()
     model.reason_step = args.reason_step
     model.beta = args.beta
     model.gamma = args.gamma
@@ -201,7 +213,7 @@ def initial_dataloaders(args, tokenizer):
                                         insert_fill=args.insert_fill,
                                         eval_motives=args.eval_motives if split == args.eval_split else "top",
                                         noisy_precision=args.noisy_precision,
-                                        sel_labels=args.readout == "gated")
+                                        sel_labels=args.readout == "gated", motive_conf=args.thought_compose == "retconfbal")
                 for split in ("train", "valid", "test")}
     if args.eval_split == "valid":
         # decode the valid split (prompt only, no target tokens) in place of test
@@ -212,7 +224,7 @@ def initial_dataloaders(args, tokenizer):
                                             max_rationale_len=args.max_rationale_len,
                                             aux_negatives=args.aux_negatives, oracle=args.oracle,
                                             motive_corpus=args.motive_corpus, eval_motives=args.eval_motives,
-                                            decode_format=True)
+                                            decode_format=True, motive_conf=args.thought_compose == "retconfbal")
     print(f"Train dataset sample: \n{datasets['train'].text_data[0]['all_input']}\n")
     loaders = {split: DataLoader(ds, batch_size=args.train_micro_batch_size if split == "train" else args.eval_batch_size,
                                  shuffle=split == "train", num_workers=args.num_workers, pin_memory=True)
@@ -372,7 +384,7 @@ def evaluate(model, tokenizer, test_dataset, info_file, args, latent_directions=
         attention_mask = torch.tensor([[0] * (max_len - len(b["attention_mask"])) + b["attention_mask"].tolist()
                                        for b in batch]).to(model.device)
         extra = {}
-        for key in ("support_emb", "support_tokens"):
+        for key in ("support_emb", "support_tokens", "motive_conf", "motive_oracle"):
             if key in batch[0]:
                 extra[key] = torch.tensor(np.stack([b[key] for b in batch])).to(model.device)
         logits_processor = LogitsProcessorList([

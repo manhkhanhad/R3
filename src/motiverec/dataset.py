@@ -17,6 +17,18 @@ CATEGORY = {"Office_Products": "office products", "Books": "books", "steam": "ga
             "Steam": "games", "Movielens": "movie"}
 
 
+def retriever_log_mass(corpus, support_dir, split, k):
+    scores = np.load(os.path.join(corpus, "retriever", "cls", f"scores_{split}.npy"), mmap_mode="r")
+    top = np.load(os.path.join(support_dir, f"support_rows_{split}.npy"), mmap_mode="r")[:, :k]
+    mass = np.empty(len(scores), dtype=np.float64)
+    for start in range(0, len(scores), 1024):
+        block = slice(start, start + 1024)
+        logits = scores[block].astype(np.float64)
+        mass[block] = (np.logaddexp.reduce(np.take_along_axis(logits, top[block], axis=1), axis=1)
+                       - np.logaddexp.reduce(logits, axis=1))
+    return mass
+
+
 class CollabRecDataset(Dataset):
     """Rows of the split CSV with the IntuRec prompt, plus collaborative reasoning supports.
 
@@ -36,7 +48,7 @@ class CollabRecDataset(Dataset):
                  dataset_type="train", reason_step=1, seed=0, support_mode="emb", rationale_tag="v5",
                  max_rationale_len=64, aux_negatives=63, oracle="", sup_anchor="",
                  motive_corpus="", insert_p=0.0, insert_fill="pred", eval_motives="top", decode_format=False,
-                 noisy_precision=-1.0, sel_labels=False):
+                 noisy_precision=-1.0, sel_labels=False, motive_conf=False):
         csv_files = glob.glob(os.path.join(f"{data_path}/{dataset}/{dataset_type}", f"{dataset}*.csv"))
         assert len(csv_files) == 1, f"Expected one {dataset}*.csv in {data_path}/{dataset}/{dataset_type}"
         frame = pd.read_csv(csv_files[0])
@@ -98,6 +110,9 @@ class CollabRecDataset(Dataset):
         self.noisy_precision, self.sel_labels, self.seed = noisy_precision, sel_labels, seed
         self.decode_format = decode_format
         self.true_motives = self.motive_target = None
+        self.motive_conf = None
+        if motive_conf and not motive_corpus:
+            raise ValueError("retconfbal requires a motive corpus")
         if motive_corpus:
             assert support_mode == "text" and self.support_rows is not None and not oracle
             corpus = os.path.join(data_path, dataset, "collab", motive_corpus)
@@ -111,6 +126,12 @@ class CollabRecDataset(Dataset):
             k = self.support_rows.shape[1]
             full = np.load(os.path.join(support_dir, f"support_rows_{dataset_type}.npy"))  # ranked, >= k + 2
             self.pred_order = full
+            if motive_conf:
+                mass = retriever_log_mass(corpus, support_dir, dataset_type, k)
+                ref = mass if dataset_type == "train" else retriever_log_mass(corpus, support_dir, "train", k)
+                if not np.isfinite(ref.std()) or ref.std() == 0:
+                    raise ValueError("Training retrieval confidence must have finite nonzero variance")
+                self.motive_conf = ((mass - ref.mean()) / ref.std()).astype(np.float32)
             if insert_fill == "similar":
                 c = np.load(os.path.join(corpus, "centroids.npy")).astype(np.float32)
                 c /= np.linalg.norm(c, axis=1, keepdims=True)
@@ -295,6 +316,10 @@ class CollabRecDataset(Dataset):
             if self.support_rows is not None:
                 slots = self.motive_slots(row)
                 sample["support_tokens"] = self.support_table[slots]
+                if self.motive_conf is not None:
+                    sample["motive_conf"] = self.motive_conf[row]
+                    sample["motive_oracle"] = np.float32(
+                        self.dataset_type == "train" and not np.array_equal(slots, self.support_rows[row]))
                 if self.sel_labels and self.true_motives is not None and "labels" in sample:
                     true = set(self.true_motives[row])
                     sample["support_is_true"] = np.array([float(s in true) for s in slots], dtype=np.float32)
