@@ -14,10 +14,11 @@ source /opt/apps/software/Anaconda3/2024.06-1/etc/profile.d/conda.sh
 conda activate rrec
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 data_root="$(realpath ../IntuRec/.claude/worktrees/motiverec/data)"
+dataset=${1:-CDs_and_Vinyl}
 corpus=motive_corpus_v6/P1000
-exec python -u src/motiverec/train.py --dataset CDs_and_Vinyl --data_path "$data_root" \
+exec python -u src/motiverec/train.py --dataset "$dataset" --data_path "$data_root" \
     --base_model Qwen/Qwen2.5-1.5B --seed 0 --sample -1 --num_workers 4 \
-    --support_dir "$data_root/CDs_and_Vinyl/collab/$corpus/stage2" --motive_corpus "$corpus" \
+    --support_dir "$data_root/$dataset/collab/$corpus/stage2" --motive_corpus "$corpus" \
     --support_mode text --support_k 3 --motive_pool inject --readout inject --reason_step 1 \
     --beta 0 --gamma 0 --thought_compose retconfbal --motive_head_weight 0.1 --insert_p 0 --insert_p_start 1 --save_last --noisy_precision -1 \
     --grad_clip 0 --lr 0.0003 --nums_epoch 3 --train_batch_size 128 --train_micro_batch_size 2 \
