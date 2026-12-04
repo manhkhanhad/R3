@@ -19,16 +19,45 @@ def main():
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("data_root", type=Path)
     parser.add_argument("output_dir", type=Path)
+    parser.add_argument("--random-motives-control", type=Path,
+                        help="Normal predictions from this exact checkpoint, for a uniform random-motive test")
     args = parser.parse_args()
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint)
     model = CollabRecF2.from_pretrained(args.checkpoint, torch_dtype=torch.bfloat16).to("cuda").eval()
     model.reason_step = 1
+    retconfbal = model.thought_compose == "retconfbal"
+    if retconfbal:
+        from safetensors import safe_open
+        with safe_open(args.checkpoint / "model.safetensors", framework="pt") as weights:
+            for name in ("conf_scale", "conf_bias"):
+                getattr(model, name).data = weights.get_tensor(name).float().to(model.device)
     category = "CDs_and_Vinyl"
     corpus = "motive_corpus_v6/P1000"
     ds = CollabRecDataset(str(args.data_root), category, tokenizer, dataset_type="test",
                           support_dir=args.data_root/category/"collab"/corpus/"stage2",
-                          support_mode="text", support_k=3, motive_corpus=corpus, seed=0)
+                          support_mode="text", support_k=3, motive_corpus=corpus, seed=0, motive_conf=retconfbal,
+                          eval_motives="random" if args.random_motives_control else "top")
     info, = (args.data_root/category/"info").glob("*.txt")
+    if args.random_motives_control:
+        with args.random_motives_control.open() as f:
+            control = json.load(f)
+        if len(control) != len(ds) or any((a["his_items"], a["tgt_item"]) != (b["his_items"], b["tgt_item"])
+                                         for a,b in zip(control, ds.data)):
+            raise ValueError("Normal control does not match test histories and targets")
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        cfg = SimpleNamespace(topk=10, temperature=1., length_penalty=1., eval_batch_size=2,
+                              data_result_meta_dir_path=str(args.output_dir))
+        evaluate(model, tokenizer, ds, str(info), cfg)
+        def score(rows):
+            return calculate_ranking_metrics((dict(r, output=r["tgt_item"]) for r in rows),
+                                             str(info), top_k=(1, 3, 5, 10))
+        normal, random = score(control), score(ds.data)
+        result = {"checkpoint": str(args.checkpoint), "control_file": str(args.random_motives_control),
+                  "seed": 0, "normal": normal, "random_motives": random,
+                  "random_minus_normal": {k: v - normal[k] for k,v in random.items() if "@" in k}}
+        (args.output_dir/"comparison.json").write_text(json.dumps(result, indent=2))
+        print(result, flush=True)
+        return
     original = ds.support_rows.copy()
     order = np.random.default_rng(0).permutation(len(ds))
     shuffled = original.copy()
