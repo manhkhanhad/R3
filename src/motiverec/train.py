@@ -232,6 +232,16 @@ def initial_dataloaders(args, tokenizer):
     return loaders["train"], loaders["valid"], loaders["test"]
 
 
+def update_best_checkpoint(output_dir, saved_epochs):
+    """Publish a relative best/ link after the model and tokenizer have finished saving."""
+    best = min(saved_epochs)
+    pending = os.path.join(output_dir, ".best.tmp")
+    if os.path.islink(pending):
+        os.unlink(pending)
+    os.symlink(os.path.basename(best[2]), pending)
+    os.replace(pending, os.path.join(output_dir, "best"))
+
+
 def train(model, tokenizer, train_loader, valid_loader, optimizer, scheduler, device, args, tracking=None):
     output_dir = run_dir(args)
     os.makedirs(output_dir, exist_ok=True)
@@ -350,6 +360,7 @@ def train(model, tokenizer, train_loader, valid_loader, optimizer, scheduler, de
         saved_epochs.sort()
         model.save_pretrained(epoch_dir)
         tokenizer.save_pretrained(epoch_dir)
+        update_best_checkpoint(output_dir, saved_epochs)
         if len(saved_epochs) > 2:
             import shutil
             shutil.rmtree(saved_epochs.pop()[2])

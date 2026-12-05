@@ -37,3 +37,5 @@ It reads the original v6/P1000 retrieval files from the adjacent IntuRec
 worktree and writes fresh checkpoints under `reference_368133/retrain_<job id>`.
 The reported test ranking uses the last epoch; checkpoint retention additionally
 preserves the two epochs with the lowest validation NTP loss.
+
+MotiveRec training exposes the epoch with the lowest validation next-token loss at `<run_dir>/best/` (earlier epoch wins ties). Use `--eval_ckpt best` to decode it. With `--save_last`, the run root still contains the last epoch.
