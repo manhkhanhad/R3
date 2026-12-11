@@ -18,6 +18,10 @@ CATEGORY = {"Office_Products": "office products", "Books": "books", "steam": "ga
 
 
 def retriever_log_mass(corpus, support_dir, split, k):
+    v8 = os.path.join(corpus, "retriever", "v8")
+    if os.path.isdir(v8):
+        with np.load(os.path.join(v8, f"conf_{split}.npz")) as confidence:
+            return confidence["log_mass"][:, k - 1].astype(np.float64)
     scores = np.load(os.path.join(corpus, "retriever", "cls", f"scores_{split}.npy"), mmap_mode="r")
     top = np.load(os.path.join(support_dir, f"support_rows_{split}.npy"), mmap_mode="r")[:, :k]
     mass = np.empty(len(scores), dtype=np.float64)

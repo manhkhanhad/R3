@@ -220,6 +220,9 @@ class NoiseGRPORecTrainer(GRPOTrainer):
             model, input_ids, embeds, attention_mask, logits_to_keep
         )
 
+        return self.policy_loss(inputs, per_token_logps, completion_mask)
+
+    def policy_loss(self, inputs, per_token_logps, completion_mask):
         # Compute the KL divergence between the model and the reference model
         if self.beta != 0.0:
             ref_per_token_logps = inputs["ref_per_token_logps"]

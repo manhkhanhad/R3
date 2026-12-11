@@ -62,6 +62,17 @@ class CollabRecF2(Qwen2ForCausalLM):
         #             (history query, pooled support), trained by BCE vs "slot is a true motive" (weight sel_weight).
         #             All gates closed -> the no-support thought. Pooling and W_*_2 reuse InjectNet's weights.
         self.readout = getattr(config, "readout", "inject")
+        # Match MotiveRec registration order for seeded initialization from base Qwen.
+        self.thought_compose = getattr(config, "thought_compose", "legacy")
+        if self.thought_compose == "retconfbal":
+            from ratt import RATT
+            if self.readout != "inject" or self.support_mode != "text":
+                raise ValueError("retconfbal requires text supports and InjectNet")
+            self.retconfbal_ablation = getattr(config, "retconfbal_ablation", "full")
+            if self.retconfbal_ablation != "no_ratt":
+                self.ratt = RATT(config.hidden_size)
+            self.conf_scale = nn.Parameter(torch.ones(()))
+            self.conf_bias = nn.Parameter(torch.zeros(()))
         self.sel_weight = 0.0
         self.last_gates = None
         if self.support_mode == "text":
@@ -77,14 +88,6 @@ class CollabRecF2(Qwen2ForCausalLM):
             self.support_proj = nn.Linear(rationale_dim, config.hidden_size)
             self.support_attn = SupportAttention(config.hidden_size)
             self.rationale_head = nn.Linear(config.hidden_size, rationale_dim)
-        self.thought_compose = getattr(config, "thought_compose", "legacy")
-        if self.thought_compose == "retconfbal":
-            from ratt import RATT
-            if self.readout != "inject" or self.support_mode != "text":
-                raise ValueError("retconfbal requires text supports and InjectNet")
-            self.ratt = RATT(config.hidden_size)
-            self.conf_scale = nn.Parameter(torch.ones(()))
-            self.conf_bias = nn.Parameter(torch.zeros(()))
         self.reason_step = 1
         self.beta = 0.0
         # Contrastive support loss (IntuRec's intuition-loss analog), weight gamma: the thought built
@@ -156,6 +159,27 @@ class CollabRecF2(Qwen2ForCausalLM):
         attn = torch.softmax(q @ k.transpose(-2, -1) / (pooled.shape[-1] ** 0.5), dim=-1)
         return (attn @ v).squeeze(1)
 
+    def mix_motives(self, latent, his_query, support_tokens, motive_conf, motive_oracle=None):
+        mix = self.inject(his_query, support_tokens).float()
+        if self.retconfbal_ablation == "fixed_half":
+            c = 0.5
+        else:
+            if motive_conf is None:
+                raise ValueError("Missing per-row retriever confidence")
+            if self.retconfbal_ablation == "no_confidence":
+                motive_conf = torch.zeros_like(motive_conf)
+            c = torch.sigmoid(self.conf_scale.float() * motive_conf.float() + self.conf_bias.float())
+            if motive_oracle is not None:
+                c = torch.where(motive_oracle.bool(), 1.0, c)
+            c = c.unsqueeze(-1)
+        t = latent.float()
+        if self.retconfbal_ablation == "no_norm_balance":
+            thought = (1 - c) * t + c * mix
+        else:
+            norm = t.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            thought = norm * ((1 - c) * t / norm + c * mix / mix.norm(dim=-1, keepdim=True).clamp_min(1e-6))
+        return thought
+
     def generate_embs(self, input_ids, support_emb=None, own_rationale=None,
                       support_tokens=None, own_tokens=None, neg_tokens=None,
                       rand_support_tokens=None, anchor_tokens=None, support_is_true=None, motive_conf=None, motive_oracle=None):
@@ -178,20 +202,14 @@ class CollabRecF2(Qwen2ForCausalLM):
         batch_indices = torch.arange(input_ids.shape[0], device=input_ids.device)
 
         if self.thought_compose == "retconfbal":
-            latent = self.ratt(mid_state, input_ids != self.config.pad_token_id, thought_ids_first)
+            if self.retconfbal_ablation == "no_ratt":
+                latent = his_query.squeeze(1)
+            else:
+                latent = self.ratt(mid_state, input_ids != self.config.pad_token_id, thought_ids_first)
             his_query = latent.to(mid_state.dtype).unsqueeze(1)
             thought = latent
             if support_tokens is not None:
-                if motive_conf is None:
-                    raise ValueError("Missing per-row retriever confidence")
-                mix = self.inject(his_query, support_tokens).float()
-                c = torch.sigmoid(self.conf_scale.float() * motive_conf.float() + self.conf_bias.float())
-                if motive_oracle is not None:
-                    c = torch.where(motive_oracle.bool(), 1.0, c)
-                c = c.unsqueeze(-1)
-                t = latent.float()
-                norm = t.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-                thought = norm * ((1 - c) * t / norm + c * F.normalize(mix, dim=-1, eps=1e-6))
+                thought = self.mix_motives(latent, his_query, support_tokens, motive_conf, motive_oracle)
         elif self.support_mode == "text":
             if support_tokens is not None and self.readout == "gated":
                 thought, self._selection_loss, gates = self.gated_readout(his_query, support_tokens, support_is_true)

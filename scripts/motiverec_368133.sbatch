@@ -1,9 +1,9 @@
 #!/bin/bash -l
 #SBATCH --job-name=MotiveRec_368133_retrain
-#SBATCH --partition=researchshort
-#SBATCH --qos=research-1-qos
+#SBATCH --partition=hadylauwresearch
+#SBATCH --qos=hadylauwresearch-priority
 #SBATCH --gres=gpu:1
-#SBATCH --constraint=l40
+#SBATCH --constraint=a40|l40|l40s|a100
 #SBATCH --cpus-per-task=20
 #SBATCH --mem=64G
 #SBATCH --time=2-00:00:00

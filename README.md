@@ -38,4 +38,4 @@ worktree and writes fresh checkpoints under `reference_368133/retrain_<job id>`.
 The reported test ranking uses the last epoch; checkpoint retention additionally
 preserves the two epochs with the lowest validation NTP loss.
 
-MotiveRec training exposes the epoch with the lowest validation next-token loss at `<run_dir>/best/` (earlier epoch wins ties). Use `--eval_ckpt best` to decode it. With `--save_last`, the run root still contains the last epoch.
+MotiveRec training exposes the epoch with the lowest validation next-token loss at `<run_dir>/best/` (earlier epoch wins ties). Use `--eval_ckpt best` to decode it. Ordinary training exports the last epoch at the run root and uses it for primary test rankings. Explicit comparison runs can request validation-best evaluation with `--use_best` or evaluate named epoch checkpoints. Retriever RL reports the final policy in `last.pt`, retains `best.pt` by validation NDCG@10, and removes the temporary resume state after publishing test results.

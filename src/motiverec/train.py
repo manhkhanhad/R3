@@ -56,8 +56,11 @@ def parser_args():
     parser.add_argument("--insert_p_start", type=float, default=-1.0,
                         help="Curriculum: train insert prob. goes linearly per epoch from this to --insert_p "
                              "(e.g. 1.0 -> 0 over 3 epochs: 1.0, 0.5, 0.0); <0 = off.")
+    parser.add_argument("--keep_epochs", type=int, default=2, help="Number of best validation epoch snapshots to retain.")
     parser.add_argument("--save_last", action="store_true",
                         help="Save the last epoch instead of the best-valid one (curriculum: last = deployment ratio).")
+    parser.add_argument("--use_best", action="store_true",
+                        help="Run the primary post-training test on the lowest-validation-NTP checkpoint.")
     parser.add_argument("--test_best", action="store_true",
                         help="Train mode: after the usual last-epoch test (result/<decode>/), also reload the saved "
                              "best-valid-NTP checkpoint and decode the test set into result/<decode>/best/.")
@@ -70,6 +73,7 @@ def parser_args():
     parser.add_argument("--eval_split", choices=["test", "valid"], default="test",
                         help="Split decoded by --train_or_test test (valid for oracle diagnostics).")
     parser.add_argument("--thought_compose", choices=["legacy", "retconfbal"], default="legacy")
+    parser.add_argument("--retconfbal_ablation", choices=["full", "fixed_half", "no_confidence", "no_norm_balance", "no_ratt"], default="full")
     parser.add_argument("--readout", choices=["inject", "gated"], default="inject",
                         help="How the thought reads text supports: IntuRec's InjectNet, or the relevance-gated "
                              "readout of CollabRec 356575 (selection BCE, weight --sel_weight).")
@@ -112,7 +116,10 @@ def parser_args():
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--length_penalty", type=float, default=1.0)
     parser.add_argument("--topk", type=int, default=10)
-    return parser.parse_args()
+    args = parser.parse_args()
+    # Keep the ordinary test and the root export on the same final epoch.
+    args.save_last = args.save_last or not args.use_best
+    return args
 
 
 def auto_run_name(args):
@@ -165,7 +172,8 @@ def initial_model(args, device):
         config.motive_head_weight = args.motive_head_weight
         config.thought_compose = args.thought_compose
         if args.thought_compose == "retconfbal":
-            config.latent_extract = "ratt"
+            config.retconfbal_ablation = args.retconfbal_ablation
+            config.latent_extract = "thought_position" if args.retconfbal_ablation == "no_ratt" else "ratt"
         config.readout = args.readout
         if args.motive_head_weight > 0:
             assert args.motive_corpus, "--motive_head_weight needs --motive_corpus"
@@ -245,6 +253,8 @@ def update_best_checkpoint(output_dir, saved_epochs):
 def train(model, tokenizer, train_loader, valid_loader, optimizer, scheduler, device, args, tracking=None):
     output_dir = run_dir(args)
     os.makedirs(output_dir, exist_ok=True)
+    if args.keep_epochs < 1:
+        raise ValueError("--keep_epochs must be positive")
     saved_epochs = []
     min_valid_loss = float("inf")
     accum = args.train_batch_size // args.train_micro_batch_size
@@ -361,7 +371,7 @@ def train(model, tokenizer, train_loader, valid_loader, optimizer, scheduler, de
         model.save_pretrained(epoch_dir)
         tokenizer.save_pretrained(epoch_dir)
         update_best_checkpoint(output_dir, saved_epochs)
-        if len(saved_epochs) > 2:
+        if len(saved_epochs) > args.keep_epochs:
             import shutil
             shutil.rmtree(saved_epochs.pop()[2])
         # Keep only the best checkpoint (lowest average valid NTP), overwriting the previous best.
@@ -467,6 +477,16 @@ def run():
             scheduler_type="linear")
         # As in run_inturec_f2.py, the test set is decoded with the model after the last epoch.
         train(model, tokenizer, train_loader, valid_loader, optimizer, scheduler, device, args, tracking)
+        if args.save_last or args.use_best:
+            with open(os.path.join(run_dir(args), ".training_complete"), "w"):
+                pass
+        if args.use_best:
+            del model, optimizer, scheduler
+            torch.cuda.empty_cache()
+            from copy import copy
+            load_args = copy(args)
+            load_args.train_or_test, load_args.eval_ckpt = "test", "best"
+            model, tokenizer = initial_model(load_args, device)
 
     info_files = glob.glob(os.path.join(f"{args.data_path}/{args.dataset}/info", "*.txt"))
     assert len(info_files) == 1, "There should be only one txt file in the directory."
@@ -485,12 +505,12 @@ def run():
         tracking.log({f"evaluation/{key}": value for key, value in metrics.items()})
         tracking.finish()
 
-    if args.train_or_test == "train" and args.test_best and not args.save_last:
+    if args.train_or_test == "train" and args.test_best and not args.use_best:
         # Second decode with the best-valid-NTP checkpoint saved in the run folder (valid uses retrieved motives).
         print("Test with the saved best-valid checkpoint -> result/<decode>/best", flush=True)
         del model
         torch.cuda.empty_cache()
-        args.train_or_test, args.eval_ckpt = "test", ""
+        args.train_or_test, args.eval_ckpt = "test", "best"
         model, tokenizer = initial_model(args, device)
         args.data_result_meta_dir_path += "/best"
         os.makedirs(args.data_result_meta_dir_path, exist_ok=True)

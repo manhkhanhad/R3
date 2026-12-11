@@ -14,6 +14,37 @@ from train import evaluate
 from utils.ranking_metrics import calculate_ranking_metrics
 
 
+def compare_gates(model, tokenizer, dataset, info, args):
+    if model.thought_compose != "retconfbal" or model.retconfbal_ablation != "full":
+        raise ValueError("Gate comparison requires a full RetConfBal checkpoint")
+    confidence = torch.sigmoid(
+        model.conf_scale.detach().cpu() * torch.from_numpy(dataset.motive_conf)
+        + model.conf_bias.detach().cpu()
+    ).numpy()
+    order = np.argsort(confidence)
+    groups = [("all", np.arange(len(dataset)))]
+    groups.extend((f"quintile_{i}", ids) for i, ids in enumerate(np.array_split(order, 5), 1))
+    result = {"checkpoint": str(args.checkpoint), "groups": {}}
+    for variant in ("full", "fixed_half"):
+        model.retconfbal_ablation = variant
+        folder = args.output_dir / variant
+        folder.mkdir(parents=True, exist_ok=True)
+        cfg = SimpleNamespace(topk=10, temperature=1., length_penalty=1., eval_batch_size=2,
+                              data_result_meta_dir_path=str(folder))
+        evaluate(model, tokenizer, dataset, str(info), cfg)
+        for name, ids in groups:
+            group = result["groups"].setdefault(name, {
+                "count": len(ids), "gate_min": float(confidence[ids].min()),
+                "gate_max": float(confidence[ids].max())})
+            rows = (dict(dataset.data[i], output=dataset.data[i]["tgt_item"]) for i in ids)
+            group[variant] = calculate_ranking_metrics(rows, str(info), top_k=(1, 3, 5, 10))
+            if variant == "fixed_half":
+                group["fixed_minus_full"] = {k: v - group["full"][k]
+                                             for k, v in group[variant].items() if "@" in k}
+        (args.output_dir / "comparison.json").write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
@@ -21,7 +52,10 @@ def main():
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--random-motives-control", type=Path,
                         help="Normal predictions from this exact checkpoint, for a uniform random-motive test")
+    parser.add_argument("--compare-gates", action="store_true")
     args = parser.parse_args()
+    if args.compare_gates and args.random_motives_control:
+        parser.error("Gate comparison uses retrieved motives in both conditions")
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint)
     model = CollabRecF2.from_pretrained(args.checkpoint, torch_dtype=torch.bfloat16).to("cuda").eval()
     model.reason_step = 1
@@ -38,6 +72,9 @@ def main():
                           support_mode="text", support_k=3, motive_corpus=corpus, seed=0, motive_conf=retconfbal,
                           eval_motives="random" if args.random_motives_control else "top")
     info, = (args.data_root/category/"info").glob("*.txt")
+    if args.compare_gates:
+        compare_gates(model, tokenizer, ds, info, args)
+        return
     if args.random_motives_control:
         with args.random_motives_control.open() as f:
             control = json.load(f)
